@@ -49,6 +49,18 @@ class ChatRequest(BaseModel):
     question: str
 
 
+class JDRequest(BaseModel):
+    job_description: str
+
+
+class JDMatchResult(BaseModel):
+    match_score: int
+    summary: str
+    matched_skills: list[str] = []
+    relevant_projects: list[str] = []
+    missing_or_partial: list[str] = []
+
+
 def read_pdf(file_path: Path) -> str:
     reader = PdfReader(file_path)
     text = ""
@@ -111,6 +123,37 @@ Rules:
     return response.choices[0].message.content
 
 
+def evaluate_jd_match(job_description: str, resume: Resume) -> JDMatchResult:
+    match_schema = JDMatchResult.model_json_schema()
+    system_prompt = f"""
+You are an expert technical recruiter evaluating how well a candidate's resume matches a job description.
+
+Candidate Resume:
+{resume.model_dump_json(indent=2)}
+
+Return ONLY valid JSON matching this schema:
+{match_schema}
+
+Rules:
+1. Base everything strictly on the candidate's actual resume—never invent skills or experience.
+2. Give a realistic match_score between 0 and 100.
+3. Keep summary to 2-3 punchy, recruiter-friendly sentences highlighting strongest alignment.
+4. List only skills actually present in the resume under matched_skills.
+5. List relevant projects or experiences from the resume under relevant_projects.
+6. List key JD requirements not explicitly shown on the resume under missing_or_partial (max 4 items).
+"""
+    response = client.chat.completions.create(
+        model=model,
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": f"Job Description:\n\n{job_description}"},
+        ],
+        response_format={"type": "json_object"},
+    )
+    data = json.loads(response.choices[0].message.content)
+    return JDMatchResult(**data)
+
+
 resume_text = read_pdf(BASE_DIR / "Resume_GauravTripathiREAL.pdf")
 cached_resume = parse_resume(resume_text)
 
@@ -129,3 +172,8 @@ def get_resume():
 def chat(request: ChatRequest):
     answer = ask_candidate(request.question, cached_resume)
     return {"answer": answer}
+
+
+@app.post("/api/match-jd")
+def match_jd(request: JDRequest):
+    return evaluate_jd_match(request.job_description, cached_resume)
