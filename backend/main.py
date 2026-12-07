@@ -1,7 +1,7 @@
 import json
 import os
 from pathlib import Path
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pypdf import PdfReader
 from dotenv import load_dotenv
@@ -11,8 +11,7 @@ from pydantic import BaseModel
 load_dotenv()
 
 BASE_DIR = Path(__file__).resolve().parent
-client = Groq(api_key=os.getenv("GROQ_API_KEY"))
-model = "openai/gpt-oss-120b"
+MODEL_NAME = "openai/gpt-oss-120b"
 
 app = FastAPI()
 
@@ -61,7 +60,25 @@ class JDMatchResult(BaseModel):
     missing_or_partial: list[str] = []
 
 
+_cached_resume: Resume | None = None
+
+
+def get_groq_client() -> Groq:
+    api_key = os.getenv("GROQ_API_KEY")
+    if not api_key:
+        raise HTTPException(
+            status_code=500,
+            detail="GROQ_API_KEY is missing in Vercel Environment Variables.",
+        )
+    return Groq(api_key=api_key)
+
+
 def read_pdf(file_path: Path) -> str:
+    if not file_path.exists():
+        raise HTTPException(
+            status_code=500,
+            detail=f"Resume PDF not found at {file_path}",
+        )
     reader = PdfReader(file_path)
     text = ""
     for page in reader.pages:
@@ -71,8 +88,15 @@ def read_pdf(file_path: Path) -> str:
     return text
 
 
-def parse_resume(resume_text: str) -> Resume:
+def get_cached_resume() -> Resume:
+    global _cached_resume
+    if _cached_resume is not None:
+        return _cached_resume
+
+    client = get_groq_client()
+    resume_text = read_pdf(BASE_DIR / "Resume_GauravTripathiREAL.pdf")
     resume_schema = Resume.model_json_schema()
+
     system_prompt = f"""
     You are an expert resume parser.
     Extract information from the resume based on its meaning, not only based on exact section headings.
@@ -88,7 +112,7 @@ def parse_resume(resume_text: str) -> Resume:
     5. Extract skills mentioned across the entire resume.
     """
     response = client.chat.completions.create(
-        model=model,
+        model=MODEL_NAME,
         messages=[
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": f"Parse the following resume:\n\n{resume_text}"},
@@ -96,10 +120,30 @@ def parse_resume(resume_text: str) -> Resume:
         response_format={"type": "json_object"},
     )
     data = json.loads(response.choices[0].message.content)
-    return Resume(**data)
+    _cached_resume = Resume(**data)
+    return _cached_resume
 
 
-def ask_candidate(question: str, resume: Resume) -> str:
+@app.get("/api")
+@app.get("/")
+def home():
+    return {
+        "message": "HireMe AI backend is running",
+        "groq_key_configured": bool(os.getenv("GROQ_API_KEY")),
+    }
+
+
+@app.get("/api/resume")
+@app.get("/resume")
+def get_resume():
+    return get_cached_resume()
+
+
+@app.post("/api/chat")
+@app.post("/chat")
+def chat(request: ChatRequest):
+    resume = get_cached_resume()
+    client = get_groq_client()
     system_prompt = f"""
 You are an AI assistant representing a job candidate.
 
@@ -114,16 +158,20 @@ Rules:
 5. Answer as if HR or a technical interviewer is interviewing this candidate.
 """
     response = client.chat.completions.create(
-        model=model,
+        model=MODEL_NAME,
         messages=[
             {"role": "system", "content": system_prompt},
-            {"role": "user", "content": question},
+            {"role": "user", "content": request.question},
         ],
     )
-    return response.choices[0].message.content
+    return {"answer": response.choices[0].message.content}
 
 
-def evaluate_jd_match(job_description: str, resume: Resume) -> JDMatchResult:
+@app.post("/api/match-jd")
+@app.post("/match-jd")
+def match_jd(request: JDRequest):
+    resume = get_cached_resume()
+    client = get_groq_client()
     match_schema = JDMatchResult.model_json_schema()
     system_prompt = f"""
 You are an expert technical recruiter evaluating how well a candidate's resume matches a job description.
@@ -143,37 +191,12 @@ Rules:
 6. List key JD requirements not explicitly shown on the resume under missing_or_partial (max 4 items).
 """
     response = client.chat.completions.create(
-        model=model,
+        model=MODEL_NAME,
         messages=[
             {"role": "system", "content": system_prompt},
-            {"role": "user", "content": f"Job Description:\n\n{job_description}"},
+            {"role": "user", "content": f"Job Description:\n\n{request.job_description}"},
         ],
         response_format={"type": "json_object"},
     )
     data = json.loads(response.choices[0].message.content)
     return JDMatchResult(**data)
-
-
-resume_text = read_pdf(BASE_DIR / "Resume_GauravTripathiREAL.pdf")
-cached_resume = parse_resume(resume_text)
-
-
-@app.get("/api")
-def home():
-    return {"message": "HireMe AI backend is running", "candidate": cached_resume.name}
-
-
-@app.get("/api/resume")
-def get_resume():
-    return cached_resume
-
-
-@app.post("/api/chat")
-def chat(request: ChatRequest):
-    answer = ask_candidate(request.question, cached_resume)
-    return {"answer": answer}
-
-
-@app.post("/api/match-jd")
-def match_jd(request: JDRequest):
-    return evaluate_jd_match(request.job_description, cached_resume)
