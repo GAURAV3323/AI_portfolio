@@ -1,0 +1,5 @@
+fastapi
+groq
+pypdf
+python-dotenv
+pydantic
